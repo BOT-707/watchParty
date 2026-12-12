@@ -1,515 +1,780 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import Head from 'next/head';
+import {
+  ArrowLeft, Check, Copy, LoaderCircle, MessageCircle, Phone, TriangleAlert, Users, Video, X,
+} from 'lucide-react';
 import { useSocket } from '../../hooks/useSocket';
 import { useWebRTC } from '../../hooks/useWebRTC';
 import { useFileStream } from '../../hooks/useFileStream';
+import { useActivityHeartbeat } from '../../hooks/useActivityHeartbeat';
+import { useLayoutMode } from '../../hooks/useLayoutMode';
+import { useLiveStream } from '../../hooks/useLiveStream';
+import { getClientId } from '../../lib/ids';
 import VideoPlayer from '../../components/VideoPlayer';
 import ChatPanel from '../../components/ChatPanel';
 import VideoCallPanel from '../../components/VideoCallPanel';
 import MediaUpload from '../../components/MediaUpload';
 import UserStatus from '../../components/UserStatus';
-import StreamProgress from '../../components/StreamProgress';
+import { transferView } from '../../components/StreamProgress';
+import Seats from '../../components/Seats';
+import Wordmark from '../../components/Wordmark';
+import { ROOM_SIZE, seatName } from '../../lib/seats';
+import {
+  isLiveQuality, loadQuality, qualitiesFor, qualityLabel, saveQuality,
+} from '../../lib/live/quality';
+
+const ROOM_CODE_RE = /^\d{5}$/;
+const NOTICE_MS = 6000;
+const REDIRECT_MS = 5000;
+
+const bySeat = (a, b) => a.seat - b.seat;
+
+const PANELS = [
+  { id: 'chat', label: 'Chat', Icon: MessageCircle },
+  { id: 'call', label: 'Call', Icon: Video },
+  { id: 'status', label: 'People', Icon: Users },
+];
+
+const copyText = async (text) => {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Clipboard API is unavailable on plain-http pages; fall back to a hidden textarea.
+    try {
+      const el = document.createElement('textarea');
+      el.value = text;
+      el.setAttribute('readonly', '');
+      el.style.position = 'fixed';
+      el.style.opacity = '0';
+      document.body.appendChild(el);
+      el.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(el);
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+};
+
+function FullScreenMessage({ title, detail, actions }) {
+  return (
+    <div className="min-app-h flex items-center justify-center bg-page px-6 py-10">
+      <div className="w-full max-w-sm animate-rise text-center">
+        <span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full border border-line bg-raised text-fg-2">
+          <TriangleAlert size={18} strokeWidth={1.5} />
+        </span>
+        <h1 className="mt-4 text-xl font-medium text-fg">{title}</h1>
+        {detail && <p className="mt-2 text-sm text-fg-2">{detail}</p>}
+        {actions && <div className="mt-6 flex flex-wrap justify-center gap-2">{actions}</div>}
+      </div>
+    </div>
+  );
+}
 
 export default function RoomPage() {
   const router = useRouter();
-  const { code: roomCode } = router.query;
+  const roomCode = typeof router.query.code === 'string' ? router.query.code : '';
+  const validCode = ROOM_CODE_RE.test(roomCode);
 
-  const { connect, disconnect, isConnected, latency } = useSocket();
+  const { socket, connectionState, latency, serverNow } = useSocket(router.isReady && validCode);
 
-  // ─── Core room state ────────────────────────────────────────────
-  // const [mySocketId, setMySocketId] = useState('');
-  // const [isHost, setIsHost] = useState(false);
-  // const [partnerConnected, setPartnerConnected] = useState(false);
-  // const [partnerSocketId, setPartnerSocketId] = useState('');
-
+  // ─── Room state ─────────────────────────────────────────────────
+  const [joined, setJoined] = useState(false);
   const [mySocketId, setMySocketId] = useState('');
-  const [isHost, setIsHost] = useState(false);
-  const [myRole, setMyRole] = useState('');
-  const [partnerRole, setPartnerRole] = useState('');
-  const [partnerConnected, setPartnerConnected] = useState(false);
-  const [partnerSocketId, setPartnerSocketId] = useState('');
-  const [userCount, setUserCount] = useState(1);
+  const [mySeat, setMySeat] = useState(0);
+  const [maxUsers, setMaxUsers] = useState(ROOM_SIZE);
+  const [members, setMembers] = useState([]); // everyone else, by seat: [{ socketId, seat }]
+  const [fatal, setFatal] = useState(null); // { message, redirect }
+  const [idleWarning, setIdleWarning] = useState(null); // seconds left
 
   // ─── Media state ────────────────────────────────────────────────
-  const [mediaData, setMediaData] = useState(null);
+  // { url, name, type, size, source: 'local' | 'remote', from, fileId }
+  const [media, setMedia] = useState(null);
   const [isBuffering, setIsBuffering] = useState(false);
-  const [partnerBuffering, setPartnerBuffering] = useState(false);
+  const [bufferingPeers, setBufferingPeers] = useState([]); // socket ids of others who are loading
+  // The quality you watch other people's films at: 'original' (the file) or a lower stream.
+  const [quality, setQuality] = useState('original');
+  const [source, setSource] = useState({ fileId: null, height: 0 }); // the film's height, once known
+  const playerVideoRef = useRef(null);
 
   // ─── UI state ───────────────────────────────────────────────────
-  const [error, setError] = useState('');
-  const [incomingCall, setIncomingCall] = useState(null);
-  const [incomingOffer, setIncomingOffer] = useState(null);
-  const [copied, setCopied] = useState(false);
+  const mode = useLayoutMode(); // 'side' | 'stacked' | 'compact'
+  const compact = mode === 'compact';
   const [sidePanel, setSidePanel] = useState('chat');
+  const [drawerOpen, setDrawerOpen] = useState(false); // the sliding panel in the compact layout
+  const [unreadChat, setUnreadChat] = useState(0);
+  const [notice, setNotice] = useState(null); // { id, text }
+  const [copied, setCopied] = useState(false);
 
-  // Refs for stale-closure-safe access inside socket handlers
-  const socketRef = useRef(null);
-  const partnerConnectedRef = useRef(false);
-  const mediaDataRef = useRef(null);
+  const othersPresent = members.length > 0;
+  const peerIds = useMemo(() => members.map((m) => m.socketId), [members]);
+  const membersRef = useRef(members);
+  membersRef.current = members;
+  const nameOf = useCallback(
+    (socketId) => seatName(membersRef.current.find((m) => m.socketId === socketId)?.seat),
+    []
+  );
+  const mediaRef = useRef(media);
+  mediaRef.current = media;
+  const isPlayingRef = useRef(false);
+  const isInCallRef = useRef(false);
+  const chatVisible = sidePanel === 'chat' && (!compact || drawerOpen);
+  const chatVisibleRef = useRef(chatVisible);
+  chatVisibleRef.current = chatVisible;
+  const compactRef = useRef(compact);
+  compactRef.current = compact;
+  const noticeId = useRef(0);
 
-  useEffect(() => { partnerConnectedRef.current = partnerConnected; }, [partnerConnected]);
-  useEffect(() => { mediaDataRef.current = mediaData; }, [mediaData]);
+  const showNotice = useCallback((text) => {
+    noticeId.current += 1;
+    setNotice({ id: noticeId.current, text });
+  }, []);
 
-  // ─── File streaming ─────────────────────────────────────────────
-  const {
-    startStreaming,
-    handleFileOffer,
-    handleFileAnswer,
-    handleFileIce,
-    cancelStream,
-    streamStatus,
-    sendProgress,
-    recvProgress,
-    streamFileName,
-    streamFileSize,
-    isReceiving,
-    forceRefresh,
-  } = useFileStream({
-    socketRef,
-    roomCode,
-    // Called when first blob is ready (15 MB threshold) AND on final assembly
-    onFileReady: ({ url, name, type, size, isPartial }) => {
-      setMediaData((prev) => ({
-        ...(prev || {}),
-        url,
-        name: name || prev?.name || '',
-        type: type || prev?.type || '',
-        size: size || prev?.size || 0,
-        file: prev?.file, // keep original File ref for re-streaming
-      }));
-      if (!isPartial) {
-        // Final complete file — request sync once
-        setTimeout(() => {
-          socketRef.current?.emit('request-sync', { roomCode });
-        }, 300);
+  useEffect(() => {
+    if (!notice) return undefined;
+    const t = setTimeout(() => setNotice((n) => (n && n.id === notice.id ? null : n)), NOTICE_MS);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  // ─── Lower qualities ────────────────────────────────────────────
+  useEffect(() => {
+    setQuality(loadQuality());
+  }, []);
+
+  const isVideo = Boolean(media) && !(media.type || '').startsWith('audio');
+  const senderHere = Boolean(media && media.source === 'remote' && media.from)
+    && members.some((m) => m.socketId === media.from);
+  const sourceHeight = media && source.fileId === media.fileId ? source.height : 0;
+  // Only qualities below the film's own: a 720p film offers 480p, not 1080p.
+  const qualityOptions = qualitiesFor(sourceHeight);
+  const viewQuality = qualityOptions.some((q) => q.id === quality) ? quality : 'original';
+  const watch = joined && senderHere && isVideo && isLiveQuality(viewQuality)
+    ? { fileId: media.fileId, from: media.from, quality: viewQuality }
+    : null;
+  const viewQualityRef = useRef(viewQuality);
+  viewQualityRef.current = viewQuality;
+
+  const chooseQuality = useCallback((id) => {
+    setQuality(id);
+    saveQuality(id);
+  }, []);
+
+  const handleSourceHeight = useCallback((height) => {
+    const current = mediaRef.current;
+    if (current) setSource({ fileId: current.fileId, height });
+  }, []);
+
+  // The sharer can't stream, or the stream kept failing: back to the file, for this visit.
+  const handleLiveFallback = useCallback((reason) => {
+    const from = mediaRef.current && mediaRef.current.from;
+    const label = qualityLabel(viewQualityRef.current);
+    setQuality('original');
+    showNotice(reason === 'unsupported'
+      ? `${nameOf(from)}'s browser can't send lower qualities, playing the original`
+      : `Couldn't keep ${label} going, back to the original`);
+  }, [showNotice, nameOf]);
+
+  const live = useLiveStream({
+    socket: joined ? socket : null,
+    selfId: mySocketId,
+    peers: joined ? peerIds : [],
+    localFileId: media && media.source === 'local' && isVideo ? media.fileId : null,
+    mediaElementRef: playerVideoRef,
+    watch,
+    onFallback: handleLiveFallback,
+  });
+  const watchingLive = Boolean(watch) && live.view.status === 'live';
+
+  // ─── File sharing ───────────────────────────────────────────────
+  const { outgoing, incoming, sendFile, clearFile, discardIncoming } = useFileStream({
+    socket,
+    selfId: mySocketId,
+    peers: joined ? peerIds : [],
+    serverNow,
+    // While you watch a lower quality the file waits, so your connection carries only the stream.
+    holdIncoming: watchingLive,
+    onIncoming: ({ fileId, from, name, size, mimeType, url }) => {
+      setMedia((prev) => {
+        // The same file resuming: keep whatever URL is already playing.
+        if (prev && prev.source === 'remote' && prev.fileId === fileId && prev.url) return { ...prev, from };
+        return { url, name, type: mimeType, size, source: 'remote', from, fileId };
+      });
+    },
+    onIncomingReady: ({ fileId, url }) => {
+      const current = mediaRef.current;
+      if (!current || current.source !== 'remote' || current.fileId !== fileId) {
+        URL.revokeObjectURL(url);
+        return;
       }
+      setMedia((prev) => (prev && prev.fileId === fileId ? { ...prev, url } : prev));
+    },
+    onIncomingCancelled: ({ fileId, from }) => {
+      const current = mediaRef.current;
+      if (!current || current.source !== 'remote' || (fileId && current.fileId !== fileId)) return;
+      showNotice(`${nameOf(from)} stopped sharing their file`);
+      setMedia(null);
     },
   });
 
-  // Keep startStreaming accessible in socket callbacks
-  const startStreamingRef = useRef(startStreaming);
-  useEffect(() => { startStreamingRef.current = startStreaming; }, [startStreaming]);
-
-  // ─── WebRTC video call ──────────────────────────────────────────
-  const {
-    localStream, remoteStream, isCallActive, isMuted, isCameraOff,
-    callStatus, availableDevices, selectedCamera, selectedMic,
-    setSelectedCamera, setSelectedMic,
-    getDevices, startCall, handleOffer, handleAnswer, handleIceCandidate,
-    endCall, toggleMute, toggleCamera,
-  } = useWebRTC({ socketRef, roomCode, onDataChannelMessage: null });
-
-  // ─── Socket initialization (runs once per roomCode) ─────────────
+  // Release object URLs once nothing plays them.
+  const mediaUrl = media ? media.url : null;
   useEffect(() => {
-    if (!roomCode) return;
+    if (!mediaUrl || !mediaUrl.startsWith('blob:')) return undefined;
+    return () => URL.revokeObjectURL(mediaUrl);
+  }, [mediaUrl]);
 
-    const socket = connect();
-    socketRef.current = socket;
+  // ─── Video call ─────────────────────────────────────────────────
+  const call = useWebRTC({ socket, joined, selfId: mySocketId, onNotice: showNotice });
+  isInCallRef.current = call.inCall;
+  const callMemberIds = new Set(call.members.map((m) => m.socketId));
 
-    const onConnect = () => {
-      socket.emit('join-room', { roomCode });
-    };
+  useActivityHeartbeat({ socket: joined ? socket : null, isPlayingRef, isInCallRef });
 
-    // const onRoomJoined = ({ socketId, isHost: host, userCount }) => {
-    //   setMySocketId(socketId);
-    //   setIsHost(host);
-    //   if (userCount === 2) {
-    //     setPartnerConnected(true);
-    //     partnerConnectedRef.current = true;
-    //     setTimeout(() => socket.emit('request-sync', { roomCode }), 500);
-    //   }
-    // };
+  // ─── Joining and room events ────────────────────────────────────
+  useEffect(() => {
+    if (!socket) return undefined;
 
-    const onRoomJoined = ({ socketId, isHost: host, role, userCount: count }) => {
+    const join = () => socket.emit('join-room', { roomCode, clientId: getClientId() });
+
+    const onRoomJoined = ({ socketId, seat, maxUsers: max, members: others }) => {
+      setJoined(true);
       setMySocketId(socketId);
-      setIsHost(host);
-      setMyRole(role);
-      setUserCount(count);
-      if (count === 2) {
-        setPartnerConnected(true);
-         partnerConnectedRef.current = true;
-        setTimeout(() => socket.emit('request-sync', { roomCode }), 500);
-        }
-      };
-
-    // const onUserJoined = ({ socketId }) => {
-    //   setPartnerConnected(true);
-    //   partnerConnectedRef.current = true;
-    //   setPartnerSocketId(socketId);
-
-    const onUserJoined = ({ socketId, role }) => {
-      setPartnerConnected(true);
-      partnerConnectedRef.current = true;
-      setPartnerSocketId(socketId);
-      setPartnerRole(role || '');
-      setUserCount(2);
-
-      const currentMedia = mediaDataRef.current;
-      if (currentMedia) {
-        // Announce the file and auto-stream if we have the raw File object
-        socket.emit('file-stream-available', {
-          roomCode,
-          fileName: currentMedia.name,
-          fileSize: currentMedia.size,
-          fileType: currentMedia.type,
-        });
-        if (currentMedia.file) {
-          setTimeout(() => startStreamingRef.current?.(currentMedia.file), 800);
-        }
-      }
+      setMySeat(seat);
+      if (max) setMaxUsers(max);
+      setMembers(Array.isArray(others) ? [...others].sort(bySeat) : []);
+      setBufferingPeers([]);
+      setIdleWarning(null);
+    };
+    const onUserJoined = ({ socketId, seat, replacedSocketId }) => {
+      setMembers((prev) => [
+        ...prev.filter((m) => m.socketId !== socketId && m.socketId !== replacedSocketId && m.seat !== seat),
+        { socketId, seat },
+      ].sort(bySeat));
+      if (replacedSocketId) setBufferingPeers((prev) => prev.filter((id) => id !== replacedSocketId));
+    };
+    const onUserLeft = ({ socketId }) => {
+      setMembers((prev) => prev.filter((m) => m.socketId !== socketId));
+      setBufferingPeers((prev) => prev.filter((id) => id !== socketId));
+    };
+    const onRoomError = ({ message, fatal: isFatal } = {}) => {
+      if (isFatal) setFatal({ message: message || 'Could not join the room', redirect: true });
+      else if (message) showNotice(message);
+    };
+    const onKicked = ({ reason } = {}) => {
+      setFatal({ message: reason ? `Disconnected: ${reason}` : 'Disconnected from the room', redirect: false });
+    };
+    const onIdleWarning = ({ secondsLeft } = {}) => setIdleWarning(secondsLeft || 120);
+    const onPeerBuffering = ({ fromSocketId, buffering } = {}) => {
+      if (!fromSocketId) return;
+      setBufferingPeers((prev) => {
+        const rest = prev.filter((id) => id !== fromSocketId);
+        return buffering ? [...rest, fromSocketId] : rest;
+      });
+    };
+    const onDisconnect = () => {
+      // Socket.io reconnects by itself; 'connect' then joins again with the same client id.
+      setJoined(false);
+      setMembers([]);
+      setBufferingPeers([]);
     };
 
-    // const onUserLeft = () => {
-    //   setPartnerConnected(false);
-    //   partnerConnectedRef.current = false;
-    //   setPartnerSocketId('');
-    //   setPartnerBuffering(false);
-    // };
-
-    const onUserLeft = ({ userCount: count }) => {
-      setPartnerConnected(false);
-      partnerConnectedRef.current = false;
-      setPartnerSocketId('');
-      setPartnerRole('');
-      setPartnerBuffering(false);
-      setUserCount(count || 1);
-    };
-
-    const onPartnerBuffering = ({ buffering }) => setPartnerBuffering(buffering);
-    const onError = ({ message }) => { setError(message); setTimeout(() => router.push('/'), 3000); };
-    const onKicked = ({ reason }) => { setError(`Disconnected: ${reason}`); setTimeout(() => router.push('/'), 3000); };
-
-    // File stream signaling
-    const onFileOffer = ({ offer }) => handleFileOffer(offer);
-    const onFileAnswer = ({ answer }) => handleFileAnswer(answer);
-    const onFileIce = ({ candidate, role }) => handleFileIce({ candidate, role });
-
-    // Video call signaling
-    const onCallOffer = ({ offer, fromSocketId }) => { setIncomingOffer({ offer, fromSocketId }); setIncomingCall({ fromSocketId }); };
-    const onCallAnswer = ({ answer }) => handleAnswer(answer);
-    const onCallIce = ({ candidate }) => handleIceCandidate(candidate);
-    const onCallEnded = () => { endCall(); setSidePanel('chat'); };
-
-    if (socket.connected) onConnect();
-    else socket.on('connect', onConnect);
-
+    socket.on('connect', join);
+    socket.on('disconnect', onDisconnect);
     socket.on('room-joined', onRoomJoined);
     socket.on('user-joined', onUserJoined);
     socket.on('user-left', onUserLeft);
-    socket.on('media-buffering', onPartnerBuffering);
-    socket.on('error', onError);
+    socket.on('room-error', onRoomError);
     socket.on('kicked', onKicked);
-    socket.on('file-rtc-offer', onFileOffer);
-    socket.on('file-rtc-answer', onFileAnswer);
-    socket.on('file-rtc-ice', onFileIce);
-    socket.on('webrtc-offer', onCallOffer);
-    socket.on('webrtc-answer', onCallAnswer);
-    socket.on('webrtc-ice-candidate', onCallIce);
-    socket.on('webrtc-call-ended', onCallEnded);
-
-    getDevices();
+    socket.on('idle-warning', onIdleWarning);
+    socket.on('media-buffering', onPeerBuffering);
+    if (socket.connected) join();
 
     return () => {
-      socket.off('connect', onConnect);
+      socket.off('connect', join);
+      socket.off('disconnect', onDisconnect);
       socket.off('room-joined', onRoomJoined);
       socket.off('user-joined', onUserJoined);
       socket.off('user-left', onUserLeft);
-      socket.off('media-buffering', onPartnerBuffering);
-      socket.off('error', onError);
+      socket.off('room-error', onRoomError);
       socket.off('kicked', onKicked);
-      socket.off('file-rtc-offer', onFileOffer);
-      socket.off('file-rtc-answer', onFileAnswer);
-      socket.off('file-rtc-ice', onFileIce);
-      socket.off('webrtc-offer', onCallOffer);
-      socket.off('webrtc-answer', onCallAnswer);
-      socket.off('webrtc-ice-candidate', onCallIce);
-      socket.off('webrtc-call-ended', onCallEnded);
-      socket.emit('leave-room');
-      disconnect();
+      socket.off('idle-warning', onIdleWarning);
+      socket.off('media-buffering', onPeerBuffering);
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomCode]);
+  }, [socket, roomCode, showNotice]);
 
-  // ─── Handle local file upload ─────────────────────────────────
-  const handleMediaLoaded = useCallback((data) => {
-    if (!data) { setMediaData(null); return; }
+  // Disconnected for good: hang up so the camera doesn't stay on behind the message.
+  const { leaveCall } = call;
+  useEffect(() => {
+    if (fatal) leaveCall();
+  }, [fatal, leaveCall]);
 
-    // Store File object so we can re-stream when partner joins later
-    setMediaData(data);
+  // A room that can't be joined sends you home after a moment.
+  useEffect(() => {
+    if (!fatal || !fatal.redirect) return undefined;
+    const t = setTimeout(() => router.push('/'), REDIRECT_MS);
+    return () => clearTimeout(t);
+  }, [fatal, router]);
 
-    if (partnerConnectedRef.current && data.file) {
-      socketRef.current?.emit('file-stream-available', {
-        roomCode,
-        fileName: data.name,
-        fileSize: data.size,
-        fileType: data.type,
-      });
-      setTimeout(() => startStreamingRef.current?.(data.file), 300);
+  // ─── Media actions ──────────────────────────────────────────────
+  const handleFileSelected = useCallback((file, mimeType) => {
+    const fileId = sendFile(file, mimeType);
+    setMedia({
+      url: URL.createObjectURL(file),
+      name: file.name,
+      type: mimeType,
+      size: file.size,
+      source: 'local',
+      from: null,
+      fileId,
+    });
+  }, [sendFile]);
+
+  const clearLocalMedia = useCallback(() => {
+    clearFile();
+    setMedia((prev) => (prev && prev.source === 'local' ? null : prev));
+  }, [clearFile]);
+
+  const stopIncoming = useCallback(() => {
+    discardIncoming({ notify: true });
+    setMedia((prev) => (prev && prev.source === 'remote' ? null : prev));
+  }, [discardIncoming]);
+
+  // ─── Call actions ───────────────────────────────────────────────
+  const { joinCall, dismissInvite, refreshDevices } = call;
+
+  const handleJoinCall = useCallback((withVideo) => {
+    setSidePanel('call');
+    if (compactRef.current) setDrawerOpen(true);
+    joinCall(withVideo);
+  }, [joinCall]);
+
+  useEffect(() => {
+    if (sidePanel === 'call') refreshDevices();
+  }, [sidePanel, refreshDevices]);
+
+  // ─── UI actions ─────────────────────────────────────────────────
+  // In the compact layout the tabs also open and close the sliding panel.
+  const openPanel = useCallback((id) => {
+    if (compact && drawerOpen && sidePanel === id) {
+      setDrawerOpen(false);
+      return;
     }
-  }, [roomCode]);
+    setSidePanel(id);
+    if (compact) setDrawerOpen(true);
+  }, [compact, drawerOpen, sidePanel]);
 
-  // ─── Call handlers ────────────────────────────────────────────
-  const acceptCall = useCallback(async () => {
-    if (!incomingOffer) return;
-    await handleOffer(incomingOffer.offer);
-    setIncomingCall(null);
-    setIncomingOffer(null);
-    setSidePanel('call');
-  }, [incomingOffer, handleOffer]);
+  useEffect(() => {
+    if (chatVisible) setUnreadChat(0);
+  }, [chatVisible]);
 
-  const rejectCall = useCallback(() => { setIncomingCall(null); setIncomingOffer(null); }, []);
+  const handleIncomingChat = useCallback(() => {
+    if (!chatVisibleRef.current) setUnreadChat((n) => n + 1);
+  }, []);
 
-  const handleStartCall = useCallback(async (withVideo) => {
-    setSidePanel('call');
-    await startCall(withVideo);
-  }, [startCall]);
+  useEffect(() => {
+    if (!compact || !drawerOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [compact, drawerOpen]);
 
-  const handleCopyCode = useCallback(() => {
+  const handleCopyCode = useCallback(async () => {
     if (!roomCode) return;
-    navigator.clipboard.writeText(roomCode).then(() => {
+    if (await copyText(roomCode)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    });
-  }, [roomCode]);
+    } else {
+      showNotice(`Couldn't copy, the room code is ${roomCode}`);
+    }
+  }, [roomCode, showNotice]);
+
+  const stayActive = useCallback(() => {
+    if (socket && socket.connected) socket.emit('activity');
+    setIdleWarning(null);
+  }, [socket]);
 
   const leaveRoom = useCallback(() => {
-    cancelStream();
-    endCall();
-    disconnect();
+    leaveCall();
+    discardIncoming({ notify: false });
+    if (socket && socket.connected) socket.emit('leave-room');
     router.push('/');
-  }, [cancelStream, endCall, disconnect, router]);
+  }, [leaveCall, discardIncoming, socket, router]);
 
-  // ─── Derived state ─────────────────────────────────────────────
-  const isActivelyStreaming = ['offering', 'sending', 'receiving', 'assembling'].includes(streamStatus);
-
-  // ─── Error / loading screens ───────────────────────────────────
-  if (error) {
+  // ─── Screens before the room ────────────────────────────────────
+  if (router.isReady && !validCode) {
     return (
-      <div className="min-h-screen bg-void flex items-center justify-center">
-        <div className="text-center space-y-4 max-w-sm px-6">
-          <div className="w-16 h-16 rounded-full bg-rose-500/20 border border-rose-500/30 flex items-center justify-center mx-auto">
-            <svg className="w-8 h-8 text-rose-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-            </svg>
-          </div>
-          <h2 className="font-display font-bold text-xl text-text-primary">{error}</h2>
-          <p className="text-text-secondary text-sm">Redirecting to home…</p>
-        </div>
+      <FullScreenMessage
+        title="That isn't a room code"
+        detail="Room codes are 5 digits"
+        actions={<button type="button" onClick={() => router.push('/')} className="btn btn-md btn-primary">Go home</button>}
+      />
+    );
+  }
+
+  if (fatal) {
+    return (
+      <FullScreenMessage
+        title={fatal.message}
+        detail={fatal.redirect ? 'Taking you home in a moment' : null}
+        actions={
+          <>
+            {!fatal.redirect && (
+              <button type="button" onClick={() => window.location.reload()} className="btn btn-md btn-primary">
+                Rejoin
+              </button>
+            )}
+            <button type="button" onClick={() => router.push('/')} className="btn btn-md btn-secondary">
+              Home
+            </button>
+          </>
+        }
+      />
+    );
+  }
+
+  if (!router.isReady) {
+    return (
+      <div className="min-app-h flex items-center justify-center bg-page" role="status" aria-label="Loading">
+        <LoaderCircle size={18} strokeWidth={1.5} className="animate-spin text-fg-3" />
       </div>
     );
   }
 
-  if (!roomCode) {
-    return (
-      <div className="min-h-screen bg-void flex items-center justify-center">
-        <div className="flex gap-2">
-          {[0, 1, 2].map((i) => (
-            <div key={i} className="loading-dot w-3 h-3 rounded-full bg-amber-400" />
-          ))}
-        </div>
-      </div>
-    );
+  // ─── Derived view state ─────────────────────────────────────────
+  const watchingRemoteFile = media && media.source === 'remote';
+  const incomingForMedia = watchingRemoteFile && incoming.fileId === media.fileId ? incoming : null;
+  const isReceiving = ['connecting', 'receiving'].includes(incoming.status);
+  const senderName = nameOf(watchingRemoteFile ? media.from : incoming.from);
+  const peopleCount = members.length + 1;
+
+  // The transfer that belongs to what's on screen: yours while you play your file, theirs while you play theirs.
+  const transfer = transferView({
+    outgoing: media && media.source === 'remote' ? null : outgoing,
+    incoming: media && media.source === 'local' ? null : incoming,
+    senderName,
+    hosting: live.hosting,
+    live: watch ? live.view : null,
+  });
+  const fileBarShown = Boolean(media) || Boolean(transfer);
+
+  let statusText;
+  let connecting = false;
+  if (!joined) {
+    statusText = connectionState === 'reconnecting' ? 'Reconnecting' : 'Connecting';
+    connecting = true;
+  } else if (outgoing.status === 'sending') {
+    statusText = `Sending ${outgoing.progress}%`;
+  } else if (isReceiving && !watchingLive) {
+    statusText = `Receiving ${incoming.progress}%`;
+  } else if (othersPresent) {
+    statusText = `${peopleCount} watching`;
+  } else {
+    statusText = 'Waiting for others';
   }
+
+  const people = joined
+    ? [{ socketId: mySocketId, seat: mySeat, isMe: true }, ...members]
+      .sort(bySeat)
+      .map((p) => ({
+        ...p,
+        buffering: p.isMe ? isBuffering : bufferingPeers.includes(p.socketId),
+        inCall: p.isMe ? call.inCall : callMemberIds.has(p.socketId),
+      }))
+    : [];
+
+  const { invite } = call;
+  let inviteTitle = '';
+  if (invite) {
+    inviteTitle = invite.members.length === 1
+      ? `${seatName(invite.members[0].seat)} started a ${invite.hasVideo ? 'video' : 'voice'} call`
+      : `${invite.members.length} people are on a ${invite.hasVideo ? 'video' : 'voice'} call`;
+  }
+
+  // ─── Layout ─────────────────────────────────────────────────────
+  // One tree for every layout, so turning the phone never restarts the film, the chat or the call.
+  const side = mode === 'side';
+  const stacked = mode === 'stacked';
+  const callLive = call.inCall || call.members.length > 0;
+  const activePanel = PANELS.find((p) => p.id === sidePanel) || PANELS[0];
+
+  const tabButtons = (rail) => PANELS.map(({ id, label, Icon }) => {
+    const active = sidePanel === id && (!compact || drawerOpen);
+    return (
+      <button
+        key={id}
+        type="button"
+        onClick={() => openPanel(id)}
+        title={label}
+        aria-label={label}
+        aria-pressed={active}
+        className={rail
+          ? `relative flex h-10 w-10 items-center justify-center rounded-lg transition-colors ${active ? 'bg-raised text-fg' : 'text-fg-3 hover:bg-raised hover:text-fg'}`
+          : `flex h-8 flex-1 items-center justify-center gap-2 rounded-md text-sm transition-colors ${active ? 'bg-raised text-fg shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]' : 'text-fg-3 hover:text-fg'}`}
+      >
+        <Icon size={16} strokeWidth={1.5} />
+        {!rail && label}
+        {id === 'chat' && unreadChat > 0 && (
+          <span
+            className={`min-w-[18px] rounded-full bg-accent px-1 text-center text-xs leading-[18px] tabular-nums text-accent-ink ${rail ? 'absolute -right-1 -top-1' : ''}`}
+          >
+            {unreadChat > 9 ? '9+' : unreadChat}
+          </span>
+        )}
+        {id === 'call' && callLive && (
+          <span className={`h-1.5 w-1.5 rounded-full ${call.inCall ? 'bg-positive' : 'bg-fg-2'} ${rail ? 'absolute right-1.5 top-1.5' : ''}`} />
+        )}
+      </button>
+    );
+  });
+
+  const fileBar = fileBarShown && (
+    <MediaUpload
+      variant="row"
+      localFile={media && media.source === 'local' ? { name: media.name, size: media.size, type: media.type } : null}
+      remoteFile={watchingRemoteFile ? { name: media.name, size: media.size, type: media.type } : null}
+      senderName={senderName}
+      transfer={transfer}
+      onFileSelected={handleFileSelected}
+      onClear={clearLocalMedia}
+      onCancelTransfer={transfer && transfer.direction === 'out' ? clearLocalMedia : stopIncoming}
+      othersPresent={othersPresent}
+      narrow={compact}
+      className={stacked ? 'px-4 sm:px-1' : 'px-1'}
+    />
+  );
+
+  let bodyClass;
+  let mainClass;
+  let groupClass;
+  let playerClass;
+  let asideClass;
+  if (side) {
+    bodyClass = 'flex min-h-0 flex-1';
+    mainClass = 'fit-area relative flex min-h-0 min-w-0 flex-1 flex-col items-center overflow-y-auto p-4 lg:p-6';
+    groupClass = 'fit-player my-auto';
+    playerClass = 'rounded-xl';
+    asideClass = 'flex min-h-0 w-[clamp(20rem,32vw,26rem)] flex-shrink-0 flex-col border-l border-line bg-sunk';
+  } else if (stacked) {
+    bodyClass = 'flex min-h-0 flex-1 flex-col';
+    mainClass = 'relative flex-shrink-0 sm:px-4 sm:pt-4';
+    groupClass = 'fit-stacked mx-auto';
+    playerClass = 'sm:rounded-xl';
+    asideClass = 'flex min-h-0 flex-1 flex-col';
+  } else {
+    bodyClass = 'relative flex min-h-0 flex-1';
+    mainClass = 'fit-area relative flex min-h-0 min-w-0 flex-1 flex-col items-center overflow-hidden bg-black';
+    groupClass = 'fit-player my-auto';
+    playerClass = '';
+    asideClass = `absolute inset-y-0 right-14 z-20 flex w-[min(22rem,calc(100%-3.5rem))] flex-col border-l border-line bg-sunk shadow-[0_0_48px_-8px_rgba(0,0,0,0.7)] transition-[transform,visibility] duration-200 ease-soft ${
+      drawerOpen ? 'visible translate-x-0' : 'invisible translate-x-full'
+    }`;
+  }
+
+  let inviteClass;
+  if (side) inviteClass = 'right-4 top-[6.5rem] w-72';
+  else if (stacked) inviteClass = 'inset-x-3 bottom-3 sm:inset-x-auto sm:right-4 sm:w-80';
+  else inviteClass = 'right-[4.25rem] top-3 w-72 max-w-[calc(100%-5rem)]';
 
   return (
     <>
-      <Head><title>Room {roomCode} — WatchTogether</title></Head>
+      <Head><title>{`Room ${roomCode} · WatchTogether`}</title></Head>
 
-      <div className="h-screen bg-void flex flex-col overflow-hidden">
+      <div className="app-shell flex flex-col overflow-hidden bg-page">
 
-        {/* ── Header ── */}
-        <header className="flex items-center justify-between px-4 py-3 border-b border-border bg-abyss flex-shrink-0">
-          <div className="flex items-center gap-3">
-            <button onClick={leaveRoom} className="flex items-center gap-2 px-3 py-1.5 rounded-lg btn-ghost text-sm font-display">
-              <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
-              </svg>
+        {/* ── Header (the compact layout keeps these in the side rail and the People panel) ── */}
+        {!compact && (
+          <header className="flex h-12 flex-shrink-0 items-center gap-1 border-b border-line bg-sunk px-2 sm:gap-2 sm:px-3">
+            <button type="button" onClick={leaveRoom} className="btn btn-sm btn-ghost px-2" aria-label="Leave room">
+              <ArrowLeft size={16} strokeWidth={1.5} />
               <span className="hidden sm:inline">Leave</span>
             </button>
-            <div className="w-px h-5 bg-border" />
-            <div className="flex items-center gap-2">
-              <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-400 animate-pulse' : 'bg-rose-400'}`} />
-              <span className="font-display font-semibold text-sm text-text-primary hidden sm:block">WatchTogether</span>
-              <span className="font-mono text-xs text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20">{roomCode}</span>
+            <Wordmark className="ml-1 mr-2 hidden lg:inline-flex" />
+            <button
+              type="button"
+              onClick={handleCopyCode}
+              title="Copy room code"
+              aria-label={copied ? 'Room code copied' : `Copy room code ${roomCode}`}
+              className="btn btn-sm btn-ghost px-2 tabular-nums tracking-[0.06em] text-fg"
+            >
+              {roomCode}
+              {copied
+                ? <Check size={16} strokeWidth={1.5} className="text-positive" />
+                : <Copy size={16} strokeWidth={1.5} className="text-fg-3" />}
+            </button>
+
+            <div className="ml-auto flex min-w-0 items-center gap-2 pr-1 text-sm text-fg-2" role="status">
+              {connecting
+                ? <LoaderCircle size={16} strokeWidth={1.5} className="flex-shrink-0 animate-spin text-fg-3" />
+                : (
+                  <>
+                    <Seats filled={peopleCount} total={maxUsers} size={12} className="sm:hidden" />
+                    <Seats filled={peopleCount} total={maxUsers} size={14} className="hidden sm:inline-flex" />
+                  </>
+                )}
+              <span className="truncate tabular-nums">{statusText}</span>
             </div>
-          </div>
+          </header>
+        )}
 
-          {/* Center status pill */}
-          <div className="flex items-center gap-2">
-            {isActivelyStreaming ? (
-              <>
-                <div className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
-                <span className="text-xs text-amber-400 font-mono">
-                  {sendProgress > 0 ? `Streaming · ${sendProgress}%` : `Receiving · ${recvProgress}%`}
-                </span>
-              </>
-            ) : (
-              <>
-                <div className={`w-1.5 h-1.5 rounded-full ${partnerConnected ? 'bg-emerald-400' : 'bg-text-muted'}`} />
-                <span className="text-xs text-text-muted font-mono">
-                  {partnerConnected ? '2/2 · Synced' : '1/2 · Waiting for partner'}
-                </span>
-              </>
-            )}
-          </div>
+        <div className={bodyClass}>
 
-          {/* Panel tabs */}
-          <div className="flex items-center gap-1">
-            {[
-              { id: 'chat', icon: <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" /></svg> },
-              { id: 'call', icon: <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M15 10l4.553-2.069A1 1 0 0121 8.82v6.36a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg> },
-              { id: 'status', icon: <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z" /></svg> },
-            ].map(({ id, icon }) => (
-              <button
-                key={id}
-                onClick={() => setSidePanel(id)}
-                className={`p-2 rounded-lg transition-colors ${sidePanel === id ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30' : 'text-text-muted hover:text-text-primary hover:bg-panel'}`}
-              >
-                {icon}
-              </button>
-            ))}
-          </div>
-        </header>
-
-        {/* ── Body ── */}
-        <div className="flex-1 flex overflow-hidden min-h-0">
-
-          {/* Left: video area */}
-          <div className="flex-1 flex flex-col p-4 gap-3 overflow-hidden min-w-0">
-
-            {/* Stream progress banner (sender & receiver) */}
-            {isActivelyStreaming && (
-              <div className="flex-shrink-0">
-                <StreamProgress
-                  status={streamStatus}
-                  fileName={streamFileName}
-                  fileSize={streamFileSize}
-                  sendProgress={sendProgress}
-                  recvProgress={recvProgress}
-                  onCancel={cancelStream}
-
-                />
-              </div>
-            )}
-
-            {/* Send complete notice */}
-            {streamStatus === 'ready' && sendProgress === 100 && !isReceiving && (
-              <div className="flex-shrink-0 flex items-center gap-3 px-4 py-2.5 bg-emerald-500/10 border border-emerald-500/20 rounded-xl animate-fade-in">
-                <svg className="w-4 h-4 text-emerald-400 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                </svg>
-                <p className="text-sm text-emerald-300 font-display">
-                  Media streamed to partner — playback is now synced!
-                </p>
-              </div>
-            )}
-
-            {/* Video player */}
-            <div className="flex-1 min-h-0">
-              <VideoPlayer
-                mediaUrl={mediaData?.url}
-                mediaType={mediaData?.type}
-                socket={socketRef.current}
-                roomCode={roomCode}
-                isHost={isHost}
-                onBuffering={(buf) => {
-                  setIsBuffering(buf);
-                  socketRef.current?.emit('media-buffering', { roomCode, buffering: buf });
-                }}
-              />
-            </div>
-
-            {/* Bottom area: upload OR receiving indicator */}
-            <div className="flex-shrink-0">
-              {isReceiving ? (
-                /* Receiving state — replaces the upload panel */
-                <div className="flex items-center gap-3 px-4 py-4 bg-surface border border-cyan-500/20 rounded-xl">
-                  <div className="relative flex-shrink-0">
-                    <div className="w-10 h-10 rounded-xl bg-cyan-500/20 border border-cyan-500/30 flex items-center justify-center">
-                      <svg className="w-5 h-5 text-cyan-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3" />
-                      </svg>
-                    </div>
-                    <div className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-cyan-400 border-2 border-abyss animate-pulse" />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm font-display font-semibold text-text-primary">Receiving stream…</p>
-                    <p className="text-xs text-text-muted truncate">
-                      {streamFileName || 'Media'} — player will load automatically when ready
+          {/* ── The film ── */}
+          <main className={mainClass}>
+            {(idleWarning !== null || notice) && (
+              <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex flex-col items-center gap-2 px-3">
+                {idleWarning !== null && (
+                  <div className="pointer-events-auto flex w-full max-w-md animate-rise items-center gap-3 rounded-xl border border-line-strong bg-card py-2 pl-4 pr-2 shadow-[0_12px_32px_-12px_rgba(0,0,0,0.7)]">
+                    <p className="flex-1 text-sm text-fg">
+                      Still there? You&apos;ll be disconnected in about {Math.max(1, Math.round(idleWarning / 60))} min
                     </p>
+                    <button type="button" onClick={stayActive} className="btn btn-sm btn-primary">
+                      I&apos;m here
+                    </button>
                   </div>
-                  <div className="text-right flex-shrink-0">
-                    <p className="text-lg font-mono font-bold text-cyan-400">{recvProgress}%</p>
-                    <p className="text-[10px] text-text-muted">received</p>
+                )}
+                {notice && (
+                  <div role="status" className="pointer-events-auto flex w-full max-w-md animate-rise items-center gap-3 rounded-xl border border-line-strong bg-card py-1.5 pl-4 pr-1.5 shadow-[0_12px_32px_-12px_rgba(0,0,0,0.7)]">
+                    <p className="flex-1 text-sm text-fg-2">{notice.text}</p>
+                    <button type="button" onClick={() => setNotice(null)} className="btn btn-icon btn-ghost" aria-label="Dismiss">
+                      <X size={16} strokeWidth={1.5} />
+                    </button>
                   </div>
-                </div>
-              ) : (
-                /* Normal upload panel */
-                <MediaUpload
-                  onMediaLoaded={handleMediaLoaded}
-                  socket={socketRef.current}
-                  roomCode={roomCode}
-                  partnerConnected={partnerConnected}
-                  isStreaming={isActivelyStreaming}
-                />
-              )}
-            </div>
-          </div>
+                )}
+              </div>
+            )}
 
-          {/* Right: side panel */}
-          <div className="w-80 xl:w-96 flex-shrink-0 p-4 flex flex-col gap-3 overflow-hidden border-l border-border">
-            {sidePanel === 'chat' && (
-              <div className="flex-1 min-h-0">
-                <ChatPanel socket={socketRef.current} roomCode={roomCode} mySocketId={mySocketId} partnerConnected={partnerConnected} />
+            <div className={groupClass} style={{ '--below': side && fileBarShown ? '64px' : '0px' }}>
+              <VideoPlayer
+                className={playerClass}
+                mediaUrl={media ? media.url : null}
+                mediaType={media ? media.type : null}
+                mediaKey={media ? media.fileId : null}
+                socket={joined ? socket : null}
+                serverNow={serverNow}
+                members={members}
+                mySeat={mySeat}
+                labelFor={nameOf}
+                receivedRanges={incomingForMedia && incomingForMedia.mode === 'stream' ? incomingForMedia.ranges : null}
+                receivedPercent={incomingForMedia ? incomingForMedia.progress : null}
+                waitingFor={watchingRemoteFile && !media.url ? { name: media.name, progress: incomingForMedia ? incomingForMedia.progress : 0 } : null}
+                emptyState={
+                  <MediaUpload variant="stage" onFileSelected={handleFileSelected} othersPresent={othersPresent} />
+                }
+                qualities={joined && senderHere && isVideo ? qualityOptions : null}
+                quality={viewQuality}
+                onQualityChange={chooseQuality}
+                live={watch ? live.view : null}
+                onSourceHeight={handleSourceHeight}
+                mediaElementRef={playerVideoRef}
+                onBufferingChange={setIsBuffering}
+                onPlayingChange={(playing) => { isPlayingRef.current = playing; }}
+              />
+              {!compact && fileBar && <div className={side ? 'mt-2' : ''}>{fileBar}</div>}
+            </div>
+          </main>
+
+          {/* ── Chat, call and people. They stay mounted so history and the call survive switching. ── */}
+          <aside className={asideClass} aria-label={compact ? activePanel.label : undefined}>
+            {compact ? (
+              <div className="flex h-12 flex-shrink-0 items-center justify-between pl-4 pr-2">
+                <span className="text-sm font-medium text-fg">{activePanel.label}</span>
+                <button type="button" onClick={() => setDrawerOpen(false)} className="btn btn-icon btn-ghost" aria-label="Close panel">
+                  <X size={16} strokeWidth={1.5} />
+                </button>
               </div>
+            ) : (
+              <nav className={`flex-shrink-0 p-2 ${stacked ? 'border-y border-line bg-sunk' : ''}`} aria-label="Side panels">
+                <div className="flex gap-0.5 rounded-lg bg-page p-0.5">{tabButtons(false)}</div>
+              </nav>
             )}
-            {sidePanel === 'call' && (
-              <div className="flex-1 min-h-0 overflow-y-auto">
+            {compact && fileBar && <div className="flex-shrink-0 border-b border-line px-3">{fileBar}</div>}
+            <div className={`relative min-h-0 flex-1 ${stacked ? 'bg-sunk' : ''}`}>
+              <div className={sidePanel === 'chat' ? 'flex h-full flex-col pt-1' : 'hidden'}>
+                <ChatPanel
+                  socket={joined ? socket : null}
+                  mySocketId={mySocketId}
+                  othersPresent={othersPresent}
+                  onIncomingMessage={handleIncomingChat}
+                />
+              </div>
+              <div className={sidePanel === 'call' ? 'h-full overflow-y-auto pt-1' : 'hidden'}>
                 <VideoCallPanel
-                  localStream={localStream} remoteStream={remoteStream} isCallActive={isCallActive}
-                  isMuted={isMuted} isCameraOff={isCameraOff} callStatus={callStatus}
-                  availableDevices={availableDevices} selectedCamera={selectedCamera} selectedMic={selectedMic}
-                  setSelectedCamera={setSelectedCamera} setSelectedMic={setSelectedMic}
-                  onStartCall={handleStartCall} onEndCall={endCall} onToggleMute={toggleMute}
-                  onToggleCamera={toggleCamera} partnerConnected={partnerConnected}
+                  localStream={call.localStream}
+                  remotes={call.remotes}
+                  callStatus={call.callStatus}
+                  inCall={call.inCall}
+                  callMembers={call.members}
+                  mySeat={mySeat}
+                  othersInRoom={members.length}
+                  isMuted={call.isMuted}
+                  isCameraOff={call.isCameraOff}
+                  availableDevices={call.availableDevices}
+                  selectedCamera={call.selectedCamera}
+                  selectedMic={call.selectedMic}
+                  setSelectedCamera={call.setSelectedCamera}
+                  setSelectedMic={call.setSelectedMic}
+                  onJoin={handleJoinCall}
+                  onLeave={leaveCall}
+                  onToggleMute={call.toggleMute}
+                  onToggleCamera={call.toggleCamera}
+                  onOpenSettings={refreshDevices}
                 />
               </div>
-            )}
-            {sidePanel === 'status' && (
-              <div className="flex-1 min-h-0 overflow-y-auto">
+              <div className={sidePanel === 'status' ? 'h-full overflow-y-auto pt-1' : 'hidden'}>
                 <UserStatus
-                  mySocketId={mySocketId} partnerConnected={partnerConnected} partnerSocketId={partnerSocketId}
-                  isBuffering={isBuffering} partnerBuffering={partnerBuffering} latency={latency}
-                  roomCode={roomCode} onCopyCode={handleCopyCode} copied={copied}
-                    myRole={myRole}
-                    partnerRole={partnerRole}
-                    userCount={userCount}
+                  connectionState={connectionState}
+                  people={people}
+                  maxUsers={maxUsers}
+                  latency={latency}
+                  roomCode={roomCode}
+                  onCopyCode={handleCopyCode}
+                  copied={copied}
                 />
               </div>
-            )}
-          </div>
+            </div>
+          </aside>
+
+          {/* ── Compact layout: the panel switcher and Leave, down the right edge ── */}
+          {compact && (
+            <nav className="relative z-30 flex w-14 flex-shrink-0 flex-col items-center gap-1 border-l border-line bg-sunk py-2" aria-label="Side panels">
+              {tabButtons(true)}
+              <span className="mt-auto pb-1 text-xs tabular-nums text-fg-3" role="status" title={statusText} aria-label={statusText}>
+                {connecting
+                  ? <LoaderCircle size={16} strokeWidth={1.5} className="animate-spin" />
+                  : `${peopleCount}/${maxUsers}`}
+              </span>
+              <button
+                type="button"
+                onClick={leaveRoom}
+                className="flex h-10 w-10 items-center justify-center rounded-lg text-fg-3 transition-colors hover:bg-raised hover:text-fg"
+                aria-label="Leave room"
+                title="Leave room"
+              >
+                <ArrowLeft size={16} strokeWidth={1.5} />
+              </button>
+            </nav>
+          )}
         </div>
       </div>
 
-      {/* ── Incoming call toast ── */}
-      {incomingCall && !isCallActive && (
-        <div className="fixed bottom-6 right-6 z-50 animate-slide-up">
-          <div className="bg-panel border border-cyan-500/30 rounded-2xl p-4 shadow-panel max-w-xs">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 rounded-full bg-cyan-500/20 border border-cyan-500/30 flex items-center justify-center animate-pulse">
-                <svg className="w-5 h-5 text-cyan-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M15 10l4.553-2.069A1 1 0 0121 8.82v6.36a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                </svg>
-              </div>
-              <div>
-                <p className="font-display font-semibold text-text-primary text-sm">Incoming Call</p>
-                <p className="text-xs text-text-secondary">Your partner wants to video chat</p>
-              </div>
+      {/* ── A call started without you ── */}
+      {invite && (
+        <div role="dialog" aria-label="Call in progress" className={`fixed z-50 animate-rise ${inviteClass}`}>
+          <div className="rounded-xl border border-line-strong bg-card p-3 shadow-[0_16px_48px_-12px_rgba(0,0,0,0.7)]">
+            <div className="flex items-center gap-3 px-1">
+              <span className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-raised text-fg-2">
+                {invite.hasVideo ? <Video size={16} strokeWidth={1.5} /> : <Phone size={16} strokeWidth={1.5} />}
+              </span>
+              <p className="min-w-0 text-sm text-fg">{inviteTitle}</p>
             </div>
-            <div className="flex gap-2">
-              <button onClick={acceptCall} className="flex-1 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 border border-emerald-500/30 text-sm font-display font-medium transition-colors">Accept</button>
-              <button onClick={rejectCall} className="flex-1 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-400 border border-rose-500/30 text-sm font-display font-medium transition-colors">Decline</button>
+            <div className="mt-3 flex gap-2">
+              <button type="button" onClick={() => handleJoinCall(invite.hasVideo)} className="btn btn-sm btn-primary flex-1">Join</button>
+              <button type="button" onClick={dismissInvite} className="btn btn-sm btn-secondary flex-1">Not now</button>
             </div>
           </div>
         </div>

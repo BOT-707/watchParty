@@ -1,14 +1,20 @@
 const express = require('express');
-const router = express.Router();
-const { createRoom, checkRoom, getRoom } = require('../controllers/roomController');
+const { createRoomController } = require('../controllers/roomController');
 
-// POST /api/rooms/create — create a new room
-router.post('/create', createRoom);
+const createRoomRoutes = (deps) => {
+  const router = express.Router();
+  const { createRoom, checkRoom, getRoom } = createRoomController(deps);
 
-// GET /api/rooms/check/:code — check if room exists & has space
-router.get('/check/:code', checkRoom);
+  // POST /api/rooms/create — create a new room, returns { code }
+  router.post('/create', createRoom);
 
-// GET /api/rooms/:code — get room details
-router.get('/:code', getRoom);
+  // GET /api/rooms/check/:code — does the room exist, and is there space?
+  router.get('/check/:code', checkRoom);
 
-module.exports = router;
+  // GET /api/rooms/:code — public room summary
+  router.get('/:code', getRoom);
+
+  return router;
+};
+
+module.exports = { createRoomRoutes };

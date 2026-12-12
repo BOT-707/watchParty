@@ -1,26 +1,33 @@
+import Head from 'next/head';
 import Link from 'next/link';
+import { ArrowLeft } from 'lucide-react';
+import Wordmark from '../components/Wordmark';
+import { displayFont } from '../lib/displayFont';
 
 export default function Custom404() {
   return (
-    <div className="min-h-screen bg-void flex flex-col items-center justify-center px-4">
-      <div className="text-center space-y-6 max-w-md">
-        <div className="font-display font-black text-[8rem] leading-none text-amber-400/20 select-none">
-          404
-        </div>
-        <div>
-          <h1 className="font-display font-bold text-2xl text-text-primary mb-2">Room Not Found</h1>
-          <p className="text-text-secondary text-sm">The room you're looking for doesn't exist or has expired.</p>
-        </div>
-        <Link
-          href="/"
-          className="inline-flex items-center gap-2 px-6 py-3 rounded-xl btn-amber text-sm font-display font-semibold"
-        >
-          <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
-          </svg>
-          Back Home
-        </Link>
+    <>
+      <Head>
+        <title>Page not found · WatchTogether</title>
+      </Head>
+      <div className={`${displayFont.variable} theme-warm min-app-h flex flex-col bg-page text-fg`}>
+        <header className="mx-auto flex h-14 w-full max-w-[1200px] flex-shrink-0 items-center px-5 sm:h-16 sm:px-8">
+          <Wordmark />
+        </header>
+        <main className="flex flex-1 items-center justify-center px-5 py-10 sm:pb-16">
+          <div className="max-w-md animate-rise text-center">
+            <p className="text-sm tabular-nums text-fg-3">404</p>
+            <h1 className="mt-3 font-display text-[36px] font-medium leading-[1.08] tracking-[-0.02em] sm:text-[40px]">Page not found</h1>
+            <p className="mt-4 text-base leading-6 text-fg-2">
+              This page doesn&apos;t exist. To join a room, enter its code on the home page.
+            </p>
+            <Link href="/" className="btn btn-md btn-secondary mt-6 sm:mt-8">
+              <ArrowLeft size={16} strokeWidth={1.5} />
+              Home
+            </Link>
+          </div>
+        </main>
       </div>
-    </div>
+    </>
   );
 }

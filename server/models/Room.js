@@ -1,75 +1,27 @@
 const mongoose = require('mongoose');
 
-const userSchema = new mongoose.Schema({
-  socketId: { type: String, required: true },
-  joinedAt: { type: Date, default: Date.now },
-});
-
-const playbackStateSchema = new mongoose.Schema({
-  isPlaying: { type: Boolean, default: false },
-  currentTime: { type: Number, default: 0 },
-  duration: { type: Number, default: 0 },
-  mediaName: { type: String, default: '' },
-  mediaType: { type: String, default: '' },
-  uploadedBy: { type: String, default: '' },
-  loadedAt: { type: Date },
-});
-
+/**
+ * A room only needs to exist and to know when it was last used.
+ * Who is connected right now lives in memory (see store/presence.js);
+ * userCount here is informational.
+ */
 const roomSchema = new mongoose.Schema(
   {
     code: {
       type: String,
       required: true,
       unique: true,
-      length: 5,
-      index: true,
+      match: /^\d{5}$/,
     },
-    users: {
-      type: [userSchema],
-      validate: {
-        validator: function (arr) {
-          return arr.length <= 2;
-        },
-        message: 'Room cannot have more than 2 users',
-      },
-    },
-    playbackState: {
-      type: playbackStateSchema,
-      default: () => ({}),
-    },
+    userCount: { type: Number, default: 0, min: 0, max: 6 },
     isActive: { type: Boolean, default: true },
     lastActivity: { type: Date, default: Date.now },
   },
-  {
-    timestamps: true,
-  }
+  { timestamps: true }
 );
 
-// TTL index: auto-delete rooms after 24 hours of inactivity
-roomSchema.index({ lastActivity: 1 }, { expireAfterSeconds: 86400 });
+// MongoDB deletes a room document 24 hours after its last activity.
+// Occupied rooms are touched regularly, so this only removes abandoned ones.
+roomSchema.index({ lastActivity: 1 }, { expireAfterSeconds: 24 * 60 * 60 });
 
-// Methods
-roomSchema.methods.isFull = function () {
-  return this.users.length >= 2;
-};
-
-roomSchema.methods.addUser = function (socketId) {
-  if (this.isFull()) throw new Error('Room is full');
-  this.users.push({ socketId });
-  this.lastActivity = new Date();
-  return this.save();
-};
-
-roomSchema.methods.removeUser = function (socketId) {
-  this.users = this.users.filter((u) => u.socketId !== socketId);
-  this.lastActivity = new Date();
-  return this.save();
-};
-
-roomSchema.methods.updatePlayback = function (state) {
-  this.playbackState = { ...this.playbackState.toObject(), ...state };
-  this.lastActivity = new Date();
-  return this.save();
-};
-
-module.exports = mongoose.model('Room', roomSchema);
+module.exports = mongoose.models.Room || mongoose.model('Room', roomSchema);

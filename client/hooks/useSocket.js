@@ -1,123 +1,80 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
-import io from 'socket.io-client';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { io } from 'socket.io-client';
+import { SERVER_URL } from '../lib/config';
 
-const SERVER_URL = process.env.NEXT_PUBLIC_SERVER_URL || 'http://localhost:5000';
+const PING_INTERVAL_MS = 5000;
+const CLOCK_SAMPLES = 12;
 
-export const useSocket = () => {
-  const socketRef = useRef(null);
-  const [isConnected, setIsConnected] = useState(false);
+/**
+ * Owns the Socket.io connection while `enabled` is true.
+ *
+ * Besides the socket it estimates the offset between this browser's clock and the
+ * server's from ping/pong round trips. serverNow() lets both peers timestamp playback
+ * events on the same clock, so latency compensation isn't thrown off when one
+ * computer's clock is a few seconds out.
+ */
+export const useSocket = (enabled) => {
+  const [socket, setSocket] = useState(null);
+  const [connectionState, setConnectionState] = useState('connecting');
   const [latency, setLatency] = useState(null);
-  const pingIntervalRef = useRef(null);
-  const listenersRef = useRef(new Map());
-
-  const connect = useCallback(() => {
-    if (socketRef.current?.connected) return socketRef.current;
-
-    socketRef.current = io(SERVER_URL, {
-      transports: ['websocket', 'polling'],
-      reconnection: true,
-      reconnectionAttempts: 5,
-      reconnectionDelay: 1000,
-      reconnectionDelayMax: 5000,
-      timeout: 10000,
-    });
-
-    const socket = socketRef.current;
-
-    socket.on('connect', () => {
-      setIsConnected(true);
-      console.log('✅ Socket connected:', socket.id);
-      startPing();
-    });
-
-    socket.on('disconnect', (reason) => {
-      setIsConnected(false);
-      console.log('❌ Socket disconnected:', reason);
-      stopPing();
-    });
-
-    socket.on('pong', ({ timestamp }) => {
-      const rtt = Date.now() - timestamp;
-      setLatency(Math.round(rtt / 2)); // One-way latency estimate
-    });
-
-    socket.on('connect_error', (err) => {
-      console.error('Socket connection error:', err.message);
-      setIsConnected(false);
-    });
-
-    return socket;
-  }, []);
-
-  const startPing = useCallback(() => {
-    stopPing();
-    pingIntervalRef.current = setInterval(() => {
-      if (socketRef.current?.connected) {
-        socketRef.current.emit('ping', { timestamp: Date.now() });
-      }
-    }, 5000);
-  }, []);
-
-  const stopPing = useCallback(() => {
-    if (pingIntervalRef.current) {
-      clearInterval(pingIntervalRef.current);
-      pingIntervalRef.current = null;
-    }
-  }, []);
-
-  const disconnect = useCallback(() => {
-    if (socketRef.current) {
-      stopPing();
-      socketRef.current.disconnect();
-      socketRef.current = null;
-      setIsConnected(false);
-    }
-  }, [stopPing]);
-
-  const emit = useCallback((event, data) => {
-    if (socketRef.current?.connected) {
-      socketRef.current.emit(event, data);
-    } else {
-      console.warn(`Cannot emit '${event}': socket not connected`);
-    }
-  }, []);
-
-  const on = useCallback((event, handler) => {
-    if (!socketRef.current) return;
-    socketRef.current.on(event, handler);
-    // Track for cleanup
-    const key = `${event}-${handler.toString().slice(0, 20)}`;
-    listenersRef.current.set(key, { event, handler });
-  }, []);
-
-  const off = useCallback((event, handler) => {
-    if (!socketRef.current) return;
-    if (handler) {
-      socketRef.current.off(event, handler);
-    } else {
-      socketRef.current.off(event);
-    }
-  }, []);
-
-  const getSocket = useCallback(() => socketRef.current, []);
-  const getSocketId = useCallback(() => socketRef.current?.id, []);
+  const offsetRef = useRef(0);
 
   useEffect(() => {
-    return () => {
-      disconnect();
-    };
-  }, [disconnect]);
+    if (!enabled) return undefined;
+    const s = io(SERVER_URL, {
+      transports: ['websocket', 'polling'],
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 10000,
+      timeout: 10000,
+    });
+    const samples = [];
+    let pingTimer = null;
 
-  return {
-    socket: socketRef.current,
-    isConnected,
-    latency,
-    connect,
-    disconnect,
-    emit,
-    on,
-    off,
-    getSocket,
-    getSocketId,
-  };
+    const ping = () => {
+      if (s.connected) s.emit('ping', { timestamp: Date.now() });
+    };
+
+    s.on('connect', () => {
+      setConnectionState('connected');
+      ping();
+      clearInterval(pingTimer);
+      pingTimer = setInterval(ping, PING_INTERVAL_MS);
+    });
+
+    s.on('disconnect', (reason) => {
+      clearInterval(pingTimer);
+      // The server ended the session (kicked, replaced): socket.io won't reconnect by itself.
+      setConnectionState(reason === 'io server disconnect' || reason === 'io client disconnect' ? 'disconnected' : 'reconnecting');
+    });
+
+    s.on('connect_error', () => setConnectionState(s.active ? 'reconnecting' : 'disconnected'));
+
+    s.on('pong', ({ timestamp, serverTimestamp } = {}) => {
+      const now = Date.now();
+      const rtt = now - timestamp;
+      if (!Number.isFinite(rtt) || rtt < 0 || !Number.isFinite(serverTimestamp)) return;
+      setLatency(Math.round(rtt / 2));
+      samples.push({ rtt, offset: serverTimestamp - (timestamp + rtt / 2) });
+      if (samples.length > CLOCK_SAMPLES) samples.shift();
+      // The sample with the shortest round trip gives the most accurate offset.
+      const best = samples.reduce((a, b) => (b.rtt < a.rtt ? b : a));
+      offsetRef.current = best.offset;
+    });
+
+    setSocket(s);
+    setConnectionState('connecting');
+
+    return () => {
+      clearInterval(pingTimer);
+      s.removeAllListeners();
+      s.disconnect();
+      setSocket(null);
+    };
+  }, [enabled]);
+
+  const serverNow = useCallback(() => Date.now() + offsetRef.current, []);
+
+  return { socket, connectionState, latency, serverNow };
 };

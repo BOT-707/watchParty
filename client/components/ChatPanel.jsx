@@ -1,50 +1,73 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { format } from 'date-fns';
+import { SendHorizontal } from 'lucide-react';
+import SeatDot from './SeatDot';
+import { seatName } from '../lib/seats';
 
-export default function ChatPanel({ socket, roomCode, mySocketId, partnerConnected }) {
+const MAX_LENGTH = 500;
+const SHOW_COUNTER_FROM = 400;
+
+export default function ChatPanel({ socket, mySocketId, othersPresent, onIncomingMessage }) {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
-  const messagesEndRef = useRef(null);
+  const listRef = useRef(null);
   const inputRef = useRef(null);
+  // Follow new messages while the list is scrolled to the end; leave it alone while
+  // someone reads back. Scrolls the list itself only, never the page around it.
+  const stickRef = useRef(true);
 
-  const scrollToBottom = useCallback(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  const toBottom = useCallback(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, []);
 
-  useEffect(() => {
-    scrollToBottom();
-  }, [messages, scrollToBottom]);
+  const onListScroll = () => {
+    const el = listRef.current;
+    if (el && el.clientHeight > 0) stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+  };
 
   useEffect(() => {
-    if (!socket) return;
+    if (stickRef.current) toBottom();
+  }, [messages, toBottom]);
+
+  // Turning the phone, opening the panel or the keyboard showing all resize the list.
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(() => {
+      if (stickRef.current) toBottom();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [toBottom]);
+
+  const onIncomingRef = useRef(onIncomingMessage);
+  onIncomingRef.current = onIncomingMessage;
+  const systemId = useRef(0);
+
+  useEffect(() => {
+    if (!socket) return undefined;
+
+    const addSystem = (message) => {
+      systemId.current += 1;
+      setMessages((prev) => [
+        ...prev,
+        { id: `sys-${systemId.current}`, type: 'system', message, timestamp: Date.now() },
+      ]);
+    };
 
     const handleMessage = (data) => {
-      setMessages((prev) => [...prev, { ...data, isOwn: data.fromSocketId === mySocketId }]);
+      if (!data || typeof data.message !== 'string') return;
+      const isOwn = data.fromSocketId === mySocketId;
+      setMessages((prev) => [...prev, { ...data, isOwn }]);
+      if (!isOwn) onIncomingRef.current?.();
     };
 
-    const handleUserJoined = ({ socketId }) => {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `sys-${Date.now()}`,
-          type: 'system',
-          message: 'Your watch partner joined the room 🎬',
-          timestamp: Date.now(),
-        },
-      ]);
+    const handleUserJoined = ({ seat, rejoined } = {}) => {
+      addSystem(`${seatName(seat)} ${rejoined ? 'reconnected' : 'joined'}`);
     };
 
-    const handleUserLeft = () => {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `sys-${Date.now()}`,
-          type: 'system',
-          message: 'Your watch partner left the room',
-          timestamp: Date.now(),
-        },
-      ]);
-    };
+    const handleUserLeft = ({ seat } = {}) => addSystem(`${seatName(seat)} left`);
 
     socket.on('chat-message', handleMessage);
     socket.on('user-joined', handleUserJoined);
@@ -59,14 +82,11 @@ export default function ChatPanel({ socket, roomCode, mySocketId, partnerConnect
 
   const sendMessage = useCallback(() => {
     if (!input.trim() || !socket) return;
-    socket.emit('chat-message', {
-      roomCode,
-      message: input.trim(),
-      timestamp: Date.now(),
-    });
+    socket.emit('chat-message', { message: input.trim() });
+    stickRef.current = true;
     setInput('');
     inputRef.current?.focus();
-  }, [input, socket, roomCode]);
+  }, [input, socket]);
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -75,93 +95,81 @@ export default function ChatPanel({ socket, roomCode, mySocketId, partnerConnect
     }
   };
 
-  return (
-    <div className="flex flex-col h-full bg-surface border border-border rounded-xl overflow-hidden">
-      {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-border">
-        <div className="flex items-center gap-2">
-          <svg className="w-4 h-4 text-amber-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-          </svg>
-          <span className="text-sm font-display font-semibold text-text-primary">Chat</span>
-        </div>
-        <span className="text-xs text-text-muted font-mono">{messages.filter(m => m.type !== 'system').length} msgs</span>
-      </div>
+  const canSend = Boolean(input.trim()) && othersPresent;
 
-      {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-2 min-h-0">
+  // The panel frame and its name come from the room page; this fills it.
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div ref={listRef} onScroll={onListScroll} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
         {messages.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-full gap-3 py-8">
-            <div className="w-12 h-12 rounded-full bg-panel border border-border flex items-center justify-center">
-              <svg className="w-6 h-6 text-text-muted" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
-              </svg>
-            </div>
-            <p className="text-text-muted text-xs text-center">No messages yet.<br />Say hello!</p>
+          <div className="flex h-full min-h-[96px] items-center justify-center text-sm text-fg-3">
+            No messages yet
           </div>
         ) : (
-          messages.map((msg) => {
+          messages.map((msg, index) => {
             if (msg.type === 'system') {
               return (
-                <div key={msg.id} className="flex justify-center">
-                  <span className="text-xs text-text-muted bg-panel px-3 py-1 rounded-full border border-border">
-                    {msg.message}
-                  </span>
-                </div>
+                <p key={msg.id} className="text-center text-xs text-fg-3">
+                  {msg.message} · <span className="tabular-nums">{format(new Date(msg.timestamp), 'HH:mm')}</span>
+                </p>
               );
             }
 
+            // Name the sender once per run of messages from the same seat.
+            const prev = messages[index - 1];
+            const showName = !msg.isOwn && (!prev || prev.type === 'system' || prev.fromSocketId !== msg.fromSocketId);
             return (
-              <div
-                key={msg.id}
-                className={`flex flex-col message-enter ${msg.isOwn ? 'items-end' : 'items-start'}`}
-              >
-                <div
-                  className={`max-w-[85%] px-3 py-2 rounded-2xl text-sm leading-relaxed ${
-                    msg.isOwn
-                      ? 'bg-amber-500/20 text-amber-100 border border-amber-500/30 rounded-tr-sm'
-                      : 'bg-panel text-text-primary border border-border rounded-tl-sm'
+              <div key={msg.id} className={`flex animate-fade flex-col gap-1 ${msg.isOwn ? 'items-end' : 'items-start'}`}>
+                {showName && (
+                  <span className="flex items-center gap-1.5 px-1 text-xs text-fg-2">
+                    <SeatDot seat={msg.seat} className="h-1.5 w-1.5" />
+                    {seatName(msg.seat)}
+                  </span>
+                )}
+                <p
+                  className={`max-w-[85%] whitespace-pre-wrap break-words rounded-xl px-3 py-2 text-sm leading-5 text-fg ${
+                    msg.isOwn ? 'rounded-tr-[4px] bg-raised' : 'rounded-tl-[4px] bg-card'
                   }`}
                 >
                   {msg.message}
-                </div>
-                <span className="text-[10px] text-text-muted mt-1 px-1 font-mono">
-                  {format(new Date(msg.timestamp), 'HH:mm')}
-                </span>
+                </p>
+                <span className="px-1 text-xs tabular-nums text-fg-3">{format(new Date(msg.timestamp), 'HH:mm')}</span>
               </div>
             );
           })
         )}
-        <div ref={messagesEndRef} />
       </div>
 
-      {/* Input */}
-      <div className="px-3 py-3 border-t border-border">
-        <div className={`flex items-center gap-2 bg-panel rounded-xl px-3 py-2 border transition-colors ${
-          input ? 'border-amber-500/40' : 'border-border'
-        }`}>
+      <div className="flex-shrink-0 px-3 pb-3 pt-1">
+        <div className={`field h-10 pl-3 pr-1 ${othersPresent ? '' : 'opacity-60'}`}>
           <input
             ref={inputRef}
             type="text"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={partnerConnected ? 'Type a message…' : 'Waiting for partner…'}
-            disabled={!partnerConnected}
-            maxLength={500}
-            className="flex-1 bg-transparent text-sm text-text-primary placeholder-text-muted outline-none disabled:opacity-40 font-body"
+            placeholder={othersPresent ? 'Message everyone' : 'Messages open when someone joins'}
+            aria-label="Message"
+            disabled={!othersPresent}
+            maxLength={MAX_LENGTH}
+            className="min-w-0 flex-1 bg-transparent text-sm text-fg placeholder:text-fg-3 disabled:cursor-not-allowed"
           />
+          {input.length >= SHOW_COUNTER_FROM && (
+            <span className="px-2 text-xs tabular-nums text-fg-3" aria-live="polite">
+              {MAX_LENGTH - input.length}
+            </span>
+          )}
           <button
+            type="button"
             onClick={sendMessage}
-            disabled={!input.trim() || !partnerConnected}
-            className="p-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+            disabled={!canSend}
+            aria-label="Send message"
+            title="Send"
+            className={`btn btn-icon ${canSend ? 'text-accent hover:bg-lift' : 'text-fg-3'}`}
           >
-            <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
-            </svg>
+            <SendHorizontal size={16} strokeWidth={1.5} />
           </button>
         </div>
-        <p className="text-[10px] text-text-muted mt-1 text-right font-mono">{input.length}/500</p>
       </div>
     </div>
   );
